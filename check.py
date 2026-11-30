@@ -95,13 +95,24 @@ def fetch_open_dates(session, site_no):
     return sorted({row["scnYmd"] for row in data if row.get("scnYmd")})
 
 
-def fetch_showtimes(session, site_no, ymd):
+def fetch_showtimes(session, site_no, ymd, *, strict=False):
     """특정 날짜의 상영 회차 목록."""
     try:
-        return api_get(session, "searchSchByMov",
-                       {"coCd": CO_CD, "siteNo": site_no, "scnYmd": ymd,
-                        "movNo": MOV_NO, "rtctlScopCd": "08"}, tries=2)
+        return api_get(
+            session,
+            "searchSchByMov",
+            {
+                "coCd": CO_CD,
+                "siteNo": site_no,
+                "scnYmd": ymd,
+                "movNo": MOV_NO,
+                "rtctlScopCd": "08",
+            },
+            tries=2,
+        )
     except Exception as e:
+        if strict:
+            raise
         log(f"  상영시간표 조회 실패({site_no}/{ymd}): {e}")
         return []
 
@@ -257,41 +268,68 @@ def check_site(session, site_no, site_name, st):
     st["failure_alerted"] = False
 
     # 첫 실행: 지금 열려 있는 날짜를 기준선으로 저장만 하고 알리지 않는다.
-    if "known_dates" not in st:
-        st["known_dates"] = dates
-        log(f"[{site_name}] 기준선 저장: {len(dates)}일 "
-            f"({dates[0] if dates else '-'} ~ {dates[-1] if dates else '-'})")
-        send_telegram(
-            f"👀 감시 시작\n🏛 {site_name}\n🎬 {MOV_NAME}\n\n"
-            f"현재 열린 예매일: {len(dates)}일\n"
-            f"{fmt_date(dates[0]) if dates else '-'} ~ "
-            f"{fmt_date(dates[-1]) if dates else '-'}\n\n"
-            f"새 날짜가 열리면 바로 알려드릴게요.",
-            silent=True,
-        )
+    # 영화별로 이미 확인한 IMAX 회차를 기록한다.
+    state_key = f"known_imax_showings:{MOV_NO}"
+    current = {}
+
+    for ymd in dates:
+        try:
+            rows = fetch_showtimes(session, site_no, ymd, strict=True)
+        except Exception as e:
+            log(f"[{site_name}] 시간표 조회 실패({ymd}): {e}")
+            return
+
+        for row in rows:
+            screen = row.get("expoScnsNm") or row.get("scnsNm") or ""
+            labels = (
+                screen,
+                row.get("scnsNm") or "",
+                row.get("movkndDsplNm") or "",
+            )
+            if not any("IMAX" in label.upper() or "아이맥스" in label
+                       for label in labels):
+                continue
+
+            start = row.get("scnsrtTm")
+            if not start:
+                continue
+
+            screen_id = row.get("scnsNo") or screen
+            showing_key = f"{ymd}|{screen_id}|{start}"
+            current[showing_key] = row
+
+    # 첫 정상 조회에서 이미 열린 회차는 알림 없이 기록한다.
+    if state_key not in st:
+        st[state_key] = sorted(current)
+        log(f"[{site_name}] IMAX 기준선 저장: {len(current)}회차")
         return
 
-    known = set(st["known_dates"])
-    new_dates = [d for d in dates if d not in known]
+    known = set(st[state_key])
+    new_by_date = {}
 
-    if new_dates:
-        log(f"[{site_name}] 🔔 신규 예매일 {len(new_dates)}개: {', '.join(new_dates)}")
-        header = (f"🔔 새 예매일이 열렸습니다! ({len(new_dates)}일)\n"
-                  f"🏛 {site_name}\n🎬 {MOV_NAME}")
-        blocks = [f"📅 {fmt_date(y)}\n{fmt_showtimes(fetch_showtimes(session, site_no, y))}"
-                  for y in new_dates]
-        msgs = build_messages(header, blocks)
-        for i, msg in enumerate(msgs):
-            if i:
-                time.sleep(1.2)  # 텔레그램 초당 전송 제한 회피
-            if not send_telegram(msg, buttons=ALERT_BUTTONS):
-                # 전송 실패 시 기준선을 갱신하지 않아 다음 회차에 재시도된다.
-                log(f"[{site_name}] 전송 실패 — 기준선 미갱신, 다음 회차에 재시도")
-                return
-    else:
-        log(f"[{site_name}] 변화 없음 ({len(dates)}일, 마지막 {dates[-1] if dates else '-'})")
+    for showing_key, row in sorted(current.items()):
+        if showing_key not in known:
+            ymd = showing_key.split("|", 1)[0]
+            new_by_date.setdefault(ymd, []).append((showing_key, row))
 
-    st["known_dates"] = dates
+    for ymd, entries in new_by_date.items():
+        # 알림에는 상영관과 시작 시각만 표시한다.
+        rows = [
+            {**row, "frSeatCnt": None}
+            for _, row in entries
+        ]
+        message = (
+            f"🔔 용아맥 신규 예매 오픈 ({len(entries)}회차)\n"
+            f"🎬 {MOV_NAME}\n"
+            f"📅 {fmt_date(ymd)}\n"
+            f"{fmt_showtimes(rows)}"
+        )
+        if not send_telegram(message, buttons=ALERT_BUTTONS):
+            log(f"[{site_name}] 알림 전송 실패({ymd}), 다음 확인에서 재시도")
+            return
+
+        known.update(showing_key for showing_key, _ in entries)
+        st[state_key] = sorted(known)
 
 
 def run_once(session):
